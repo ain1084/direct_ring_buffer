@@ -10,6 +10,14 @@ use std::{
 };
 
 /// Producer part of the ring buffer.
+///
+/// ```compile_fail,E0277
+/// use direct_ring_buffer::Producer;
+/// use std::rc::Rc;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Producer<Rc<u8>>>();
+/// ```
 pub struct Producer<T> {
     buffer: Arc<DirectRingBuffer<T>>,
     index: usize,
@@ -167,9 +175,17 @@ impl<T> Producer<T> {
     }
 }
 
-unsafe impl<T> Send for Producer<T> {}
+unsafe impl<T: Send> Send for Producer<T> {}
 
 /// Consumer part of the ring buffer.
+///
+/// ```compile_fail,E0277
+/// use direct_ring_buffer::Consumer;
+/// use std::rc::Rc;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Consumer<Rc<u8>>>();
+/// ```
 pub struct Consumer<T> {
     buffer: Arc<DirectRingBuffer<T>>,
     index: usize,
@@ -327,7 +343,7 @@ impl<T> Consumer<T> {
     }
 }
 
-unsafe impl<T> Send for Consumer<T> {}
+unsafe impl<T: Send> Send for Consumer<T> {}
 
 struct DirectRingBuffer<T> {
     raw: *mut [T],

@@ -7,7 +7,7 @@ const CONCURRENT_TEST_COUNT: usize = 50_000;
 
 mod tests {
     use direct_ring_buffer::{create_ring_buffer, Consumer, Producer};
-    use rand::Rng;
+    use rand::RngExt;
     use std::{
         sync::{Arc, Mutex},
         thread::{self, JoinHandle},
@@ -503,6 +503,35 @@ mod tests {
         assert_eq!(c.available(), 2);
         assert_eq!(read_array(&mut c, 2), &[27, 28]);
         assert_eq!(c.available(), 0);
+    }
+
+    #[test]
+    fn test_send_non_copy_elements_across_threads() {
+        let (mut producer, mut consumer) = create_ring_buffer::<String>(2);
+        let writer = thread::spawn(move || {
+            let written = producer.write_slices(
+                |items, _| {
+                    items[0] = String::from("first");
+                    items[1] = String::from("second");
+                    2
+                },
+                None,
+            );
+            assert_eq!(written, 2);
+        });
+        writer.join().expect("producer thread panicked");
+
+        let reader = thread::spawn(move || {
+            let read = consumer.read_slices(
+                |items, _| {
+                    assert_eq!(items, ["first", "second"]);
+                    items.len()
+                },
+                None,
+            );
+            assert_eq!(read, 2);
+        });
+        reader.join().expect("consumer thread panicked");
     }
 
     #[test]

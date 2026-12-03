@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0] - 2026-12-04
+
+### Fixed
+
+- **Breaking change:** `Producer<T>` and `Consumer<T>` now implement `Send` only when `T: Send`. This prevents safe code from transferring values such as `Rc<T>` across threads through the buffer. These values remain usable when both halves stay on the same thread. ([#3](https://github.com/ain1084/direct_ring_buffer/issues/3))
+
+### Added
+
+- Regression tests for the `Send` bounds and for transferring `String` values between threads.
+- A cross-thread `usize` transfer benchmark. The element read, write, and transfer benchmarks now report both elements and bytes per second.
+
+### Changed
+
+- Clarified the `Default`, `Copy`, and `Send` requirements in the README and showed the slice callbacks' offsets and contents when the buffer wraps around.
+- Updated the CI checkout and cache actions. Cache keys now include `Cargo.toml` so dependency changes are reflected even when `Cargo.lock` is absent.
+- Updated the `rand` and `criterion` development dependencies.
+
 ## [0.2.2] - 2025-10-17
 
 ### Added

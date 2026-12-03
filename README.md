@@ -43,15 +43,10 @@ eliminating undefined behavior (UB) while maintaining performance comparable to 
 
 ## Type Constraints
 
-The type parameter `T` no longer needs to be `Copy` for the buffer itself.  
-All internal elements are fully initialized at creation time using `T::default()`.
-
-Operation-level requirements:
-
-- **`read_element` / `write_element`** — require `T: Copy`, since they move values by copy.  
-- **`read_slices` / `write_slices`** — do *not* require `Copy`; they operate directly on initialized memory.
-
-This enables both high-performance numeric buffers and safe use of complex types.
+- **`create_ring_buffer`** requires `T: Default` and initializes every slot with `T::default()`.
+- **`read_element` / `write_element`** require `T: Copy` because they copy values.
+- **`read_slices` / `write_slices`** can handle non-`Copy` types such as `String` by operating directly on initialized slots.
+- **Moving a `Producer<T>` or `Consumer<T>` to another thread** requires `T: Send` because the buffer can transfer ownership of elements between threads. Types such as `Rc<u8>` can still be used when both halves stay on the same thread.
 
 ---
 
@@ -83,52 +78,54 @@ consumer.read_slices(|buf, offset| {
 
 ### Wrap-Around
 
+A single call to `write_slices` or `read_slices` can invoke the callback twice
+when the requested range crosses the end of the buffer. Each callback receives
+one contiguous slice. Its `offset` counts the elements already processed in
+that API call and starts at zero for each new call.
+
+In the example below, the buffer has five slots. Writing four elements and
+reading three leaves `[4]` in the buffer and one writable slot at the end.
+
+| API call | First callback | Second callback |
+| --- | --- | --- |
+| Write `[6, 7, 8]` | Offset `0`, write `[6]` at the end | Offset `1`, write `[7, 8]` at the beginning |
+| Read four elements | Offset `0`, read `[4, 6]` at the end | Offset `2`, read `[7, 8]` at the beginning |
+
 ```rust
 use direct_ring_buffer::create_ring_buffer;
 
 let (mut producer, mut consumer) = create_ring_buffer::<u8>(5);
 
-// Prep: fill 4 slots so the head/tail positions make the next write split.
-// Then consume only 3, leaving 1 element inside to force a wrap on the next write.
 producer.write_slices(|buf, _| {
-    buf[..4].copy_from_slice(&[1, 2, 3, 4]);
-    4
-}, None);
-consumer.read_slices(|buf, _| {
-    assert_eq!(&buf[..3], &[1, 2, 3]);
-    3
-}, None);
-// Buffer now holds a single element `[4]` near the end; the next write will wrap.
+    buf.copy_from_slice(&[1, 2, 3, 4]);
+    buf.len()
+}, Some(4));
+consumer.read_slices(|buf, _| buf.len(), Some(3));
 
-// Write 3 elements in **one** call. The closure may be invoked twice:
-// - first for the tail end (offset = 0, write 1 element),
-// - second for the wrapped beginning (offset = 1, write 2 elements).
-let write_seq = [6, 7, 8];
-producer.write_slices(|buf, offset| {
-    // `offset` is the linear position (in elements) already written in THIS call.
-    let n = buf.len().min(write_seq.len() - offset);
-    buf[..n].copy_from_slice(&write_seq[offset..offset + n]);
-    n
-}, None);
+let input = [6, 7, 8];
+let mut write_chunks = Vec::new();
+let written = producer.write_slices(|buf, offset| {
+    write_chunks.push((offset, buf.len()));
+    buf.copy_from_slice(&input[offset..offset + buf.len()]);
+    buf.len()
+}, Some(input.len()));
 
-// Read back all 4 elements now in the buffer: `[4, 6, 7, 8]`.
-// This read may also split into two contiguous chunks (end then start).
-let mut out = [0u8; 4];
-consumer.read_slices(|buf, offset| {
-    // `offset` is the linear position already read in THIS call.
-    let n = buf.len().min(out.len() - offset);
-    out[offset..offset + n].copy_from_slice(&buf[..n]);
-    n
-}, None);
+assert_eq!(written, 3);
+assert_eq!(write_chunks, [(0, 1), (1, 2)]);
 
-assert_eq!(out, [4, 6, 7, 8]);
+let mut read_chunks = Vec::new();
+let read = consumer.read_slices(|buf, offset| {
+    read_chunks.push((offset, buf.to_vec()));
+    buf.len()
+}, Some(4));
+
+assert_eq!(read, 4);
+assert_eq!(read_chunks, [(0, vec![4, 6]), (2, vec![7, 8])]);
 ```
 
-💬 **Notes**
-
-- The closure can be called up to twice per operation (once for the tail, once for the wrapped head).
-- On the first invocation offset == 0; if a second invocation occurs, offset equals the number of elements processed in the first invocation.
-- Always return the actual number of elements written/read (≤ buf.len()); returning less stops the operation early.
+The callback returns the number of elements it processed. Returning fewer
+than the slice length ends the operation early. If no elements can be
+processed, the callback runs zero times.
 
 ### Single-element
 
