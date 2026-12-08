@@ -123,9 +123,16 @@ assert_eq!(read, 4);
 assert_eq!(read_chunks, [(0, vec![4, 6]), (2, vec![7, 8])]);
 ```
 
-The callback returns the number of elements it processed. Returning fewer
-than the slice length ends the operation early. If no elements can be
-processed, the callback runs zero times.
+The callback returns the number of elements it processed. A return value below
+the slice length counts that many elements and ends the operation. Returning a
+value greater than the slice length panics. If no elements can be processed,
+the callback runs zero times.
+
+If a callback panics (including by returning a count greater than the slice
+length), the call leaves its read or write position unchanged and consumes or
+publishes no elements, even if the first callback returned successfully before
+the buffer wrapped. Changes made to writable slices and other side effects of
+the callback remain.
 
 ### Single-element
 

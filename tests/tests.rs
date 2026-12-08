@@ -9,11 +9,169 @@ mod tests {
     use direct_ring_buffer::{create_ring_buffer, Consumer, Producer};
     use rand::RngExt;
     use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
         sync::{Arc, Mutex},
         thread::{self, JoinHandle},
     };
 
     use crate::CONCURRENT_TEST_COUNT;
+
+    thread_local! {
+        static TRACKED_LIVE_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Tracked;
+
+    impl Tracked {
+        fn new() -> Self {
+            TRACKED_LIVE_COUNT.with(|count| count.set(count.get() + 1));
+            Self
+        }
+    }
+
+    impl Default for Tracked {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            TRACKED_LIVE_COUNT.with(|count| count.set(count.get() - 1));
+        }
+    }
+
+    #[test]
+    fn test_write_element_drops_overwritten_values() {
+        TRACKED_LIVE_COUNT.with(|count| count.set(0));
+        {
+            let (mut p, _c) = create_ring_buffer::<Tracked>(2);
+            assert!(p.write_element(Tracked::new()));
+        }
+        assert_eq!(TRACKED_LIVE_COUNT.with(|count| count.get()), 0);
+    }
+
+    fn buffer_at_last_slot() -> (Producer<u8>, Consumer<u8>) {
+        let (mut p, mut c) = create_ring_buffer(4);
+        for value in 0..3 {
+            assert!(p.write_element(value));
+            assert_eq!(c.read_element(), Some(value));
+        }
+        (p, c)
+    }
+
+    #[test]
+    fn test_zero_capacity() {
+        let (mut p, mut c) = create_ring_buffer::<u8>(0);
+        assert_eq!(p.available(), 0);
+        assert_eq!(c.available(), 0);
+        assert!(!p.write_element(1));
+        assert_eq!(c.read_element(), None);
+        assert_eq!(p.write_slices(|_, _| panic!("empty write slice"), None), 0);
+        assert_eq!(c.read_slices(|_, _| panic!("empty read slice"), None), 0);
+    }
+
+    #[test]
+    fn test_write_slices_panics_on_oversized_count() {
+        let (mut p, mut c) = buffer_at_last_slot();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            p.write_slices(
+                |data, offset| {
+                    assert_eq!(offset, 0);
+                    data.copy_from_slice(&[42]);
+                    usize::MAX
+                },
+                None,
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(p.available(), 4);
+        assert_eq!(c.available(), 0);
+        assert!(p.write_element(7));
+        assert!(p.write_element(8));
+        assert_eq!(c.read_element(), Some(7));
+        assert_eq!(c.read_element(), Some(8));
+        assert_eq!(c.read_element(), None);
+    }
+
+    #[test]
+    fn test_read_slices_panics_on_oversized_count() {
+        let (mut p, mut c) = buffer_at_last_slot();
+        assert!(p.write_element(42));
+        assert!(p.write_element(7));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            c.read_slices(
+                |data, offset| {
+                    assert_eq!(offset, 0);
+                    assert_eq!(data, &[42]);
+                    data.len() + 1
+                },
+                None,
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(p.available(), 2);
+        assert_eq!(c.available(), 2);
+        assert_eq!(c.read_element(), Some(42));
+        assert_eq!(c.read_element(), Some(7));
+        assert_eq!(c.read_element(), None);
+    }
+
+    #[test]
+    fn test_write_slices_panic_after_wrap() {
+        let (mut p, mut c) = buffer_at_last_slot();
+        let mut offsets = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            p.write_slices(
+                |data, offset| {
+                    offsets.push(offset);
+                    if offset != 0 {
+                        panic!("second write slice");
+                    }
+                    data[0] = 42;
+                    data.len()
+                },
+                None,
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(offsets, [0, 1]);
+        assert_eq!(p.available(), 4);
+        assert_eq!(c.available(), 0);
+        assert!(p.write_element(7));
+        assert!(p.write_element(8));
+        assert_eq!(c.read_element(), Some(7));
+        assert_eq!(c.read_element(), Some(8));
+        assert_eq!(c.read_element(), None);
+    }
+
+    #[test]
+    fn test_read_slices_panic_after_wrap() {
+        let (mut p, mut c) = buffer_at_last_slot();
+        assert!(p.write_element(42));
+        assert!(p.write_element(7));
+        let mut seen = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            c.read_slices(
+                |data, offset| {
+                    seen.extend_from_slice(data);
+                    if offset != 0 {
+                        panic!("second read slice");
+                    }
+                    data.len()
+                },
+                None,
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(seen, [42, 7]);
+        assert_eq!(p.available(), 2);
+        assert_eq!(c.available(), 2);
+        assert_eq!(c.read_element(), Some(42));
+        assert_eq!(c.read_element(), Some(7));
+        assert_eq!(c.read_element(), None);
+    }
 
     #[test]
     fn test_empty() {
@@ -215,13 +373,6 @@ mod tests {
             ),
             10
         );
-    }
-
-    #[test]
-    fn test_null_buffer() {
-        let (p, c) = create_ring_buffer::<u8>(0);
-        assert_eq!(p.available(), 0);
-        assert_eq!(c.available(), 0);
     }
 
     #[test]

@@ -64,9 +64,9 @@ impl<T> Producer<T> {
     ///   buffer wraps around, the closure may be called twice. The slice passed
     ///   to the closure contains the currently writable elements. The offset is
     ///   `0` for the first call and increases by the number of elements written
-    ///   in subsequent calls. If the closure returns a value less than the
-    ///   length of the slice passed to it, it is considered as an interruption
-    ///   of the write operation by that number of elements.
+    ///   in subsequent calls. If the closure returns a count below the slice
+    ///   length, the operation counts that many elements and stops. The closure
+    ///   must not return a count greater than the slice length.
     /// * `max_size` - An optional parameter specifying the maximum number of elements
     ///   to write. If `None`, the method will write up to the number of
     ///   available elements.
@@ -74,6 +74,14 @@ impl<T> Producer<T> {
     /// # Returns
     ///
     /// The number of elements written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the closure panics or returns a count greater than the slice
+    /// length. In either case, this call leaves the write position unchanged
+    /// and publishes no elements, even if an earlier invocation of the closure
+    /// returned successfully. Changes to the writable slices and other side
+    /// effects of the closure remain.
     ///
     /// # Example
     ///
@@ -230,10 +238,10 @@ impl<T> Consumer<T> {
     ///   there are no readable elements. If the buffer wraps around, the closure
     ///   may be called twice. The slice passed to the closure contains the
     ///   currently accessible elements. The offset is `0` for the first call
-    ///   and increases by the number of elements read in subsequent calls. If
-    ///   the closure returns a value less than the length of the slice passed to
-    ///   it, it is considered as an interruption of the read operation by that
-    ///   number of elements.
+    ///   and increases by the number of elements read in subsequent calls.
+    ///   If the closure returns a count below the slice length, the operation
+    ///   counts that many elements and stops. The closure must not return a
+    ///   count greater than the slice length.
     /// * `max_size` - An optional parameter specifying the maximum number of elements
     ///   to read. If `None`, the method will read up to the number of
     ///   available elements.
@@ -241,6 +249,13 @@ impl<T> Consumer<T> {
     /// # Returns
     ///
     /// The number of elements read.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the closure panics or returns a count greater than the slice
+    /// length. In either case, this call leaves the read position unchanged
+    /// and consumes no elements, even if an earlier invocation of the closure
+    /// returned successfully. Side effects of the closure remain.
     ///
     /// # Example
     ///
@@ -371,13 +386,13 @@ impl<T> DirectRingBuffer<T> {
         unsafe { self.buf.as_ptr().add(count) }
     }
 
-    /// Updates the index to wrap around the buffer.
+    /// Returns the advanced index, wrapping to zero at the end of the buffer.
     #[inline]
-    fn wraparound_index(&self, index: &mut usize, advance: usize) {
-        *index = if *index + advance >= self.size {
+    fn wraparound_index(&self, index: usize, advance: usize) -> usize {
+        if index + advance >= self.size {
             0
         } else {
-            *index + advance
+            index + advance
         }
     }
 
@@ -390,7 +405,7 @@ impl<T> DirectRingBuffer<T> {
             None
         } else {
             let ret = Some(unsafe { self.ptr_at(*index).read() });
-            self.wraparound_index(index, 1);
+            *index = self.wraparound_index(*index, 1);
             self.used.fetch_sub(1, Ordering::Release);
             ret
         }
@@ -401,14 +416,14 @@ impl<T> DirectRingBuffer<T> {
         if self.available_write() == 0 {
             false
         } else {
-            unsafe { self.ptr_at(*index).write(value) };
-            self.wraparound_index(index, 1);
+            drop(unsafe { self.ptr_at(*index).replace(value) });
+            *index = self.wraparound_index(*index, 1);
             self.used.fetch_add(1, Ordering::Release);
             true
         }
     }
 
-    /// Read/Write common process.
+    /// Processes slices for a read or write operation.
     fn process_slices(
         &self,
         index: &mut usize,
@@ -417,21 +432,25 @@ impl<T> DirectRingBuffer<T> {
         max_size: Option<usize>,
         update_used: impl FnOnce(&AtomicUsize, usize),
     ) -> usize {
+        let mut part_index = *index;
         let mut total_processed = 0;
         let max_size = max_size.unwrap_or(available).min(available);
 
         while total_processed < max_size {
-            let part_start = *index;
-            let part_len = (self.size - part_start).min(max_size - total_processed);
-            let processed = f(self.ptr_at(part_start), part_len, total_processed);
+            let part_len = (self.size - part_index).min(max_size - total_processed);
+            let processed = f(self.ptr_at(part_index), part_len, total_processed);
+            assert!(
+                processed <= part_len,
+                "callback returned {processed}, which exceeds slice length {part_len}"
+            );
             total_processed += processed;
-            self.wraparound_index(index, processed);
+            part_index = self.wraparound_index(part_index, processed);
             if processed < part_len {
-                // Aborting the operation because the return value
-                // from the closure is smaller then expected.
+                // Stop early if the callback processed fewer elements than the slice length.
                 break;
             }
         }
+        *index = part_index;
         update_used(&self.used, total_processed);
         total_processed
     }
@@ -446,6 +465,8 @@ impl<T> Drop for DirectRingBuffer<T> {
 }
 
 /// Creates a ring buffer with the specified size.
+///
+/// A zero-capacity buffer is valid and has no readable or writable elements.
 ///
 /// # Arguments
 ///

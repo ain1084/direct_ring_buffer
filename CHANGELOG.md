@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.1] - 2026-12-09
+
+### Fixed
+
+- Prevented invalid slice callback counts from corrupting the ring buffer. `read_slices` and `write_slices` now panic if a callback returns more than the slice length, leaving the ring buffer unchanged. ([#4](https://github.com/ain1084/direct_ring_buffer/issues/4))
+- Kept the read and write positions in sync with the buffered element count when a slice callback panics, including after a wraparound. A call that unwinds consumes or publishes no elements. ([#4](https://github.com/ain1084/direct_ring_buffer/issues/4))
+- Dropped the overwritten element in `write_element` instead of leaking it when `T` implements `Drop`.
+
+### Added
+
+- Regression tests for oversized callback counts, panics after wraparound, zero-capacity operations, and dropping overwritten elements in `write_element`.
+- A local Miri test script, `./scripts/test-miri.sh`, that installs nightly and the required components as needed.
+- A `.markdownlint.yaml` configuration file for Markdown linting.
+
+### Changed
+
+- Documented how slice operations handle short and oversized callback counts, what happens on panic, and how a zero-capacity buffer behaves.
+
 ## [0.3.0] - 2026-12-04
 
 ### Fixed
@@ -69,8 +87,7 @@
 ### Changed
 
 - Updated documentation to reflect the new methods (`write_slices` and `read_slices`).
-- Modified example code in the documentation to use `write_slices` and `read_slices` 
-  instead of the deprecated `write` and `read`.
+- Modified example code in the documentation to use `write_slices` and `read_slices` instead of the deprecated `write` and `read`.
 - Example code now includes usage of `write_element` and `read_element`.
 
 ### Fixed
